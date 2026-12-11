@@ -1,11 +1,12 @@
 /*
- * Valorant Outline Smooth v14 - filtre video OBS (GPU)
+ * Valorant Outline Smooth v15 - filtre video OBS (GPU)
  *
- * Basé sur la v13, avec stabilisation temporelle a DEUX etages :
- * 1) TempMask (apres Compose) : stabilise le masque avant Ridge/Prune.
- * 2) Temporal (avant Final)  : stabilisation bidirectionnelle (haut + bas)
- *    avec zone morte anti-scintillement, tout en gardant une apparition
- *    rapide (peek) et une disparition immediate (mouvement rapide / no ghost).
+ * Basé sur la v14, avec :
+ * - Reglages par defaut calibres sur la capture utilisateur
+ * - Anti-clignotement renforce : voisinage a double rayon (3 px et 7 px)
+ *   pour maintenir les portions qui decrochent 1-2 frames, zone morte
+ *   elargie et facteur de verrouillage beaucoup plus fort a haut reglage,
+ *   tout en gardant apparition (peek) et disparition (mouvement) rapides.
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -218,7 +219,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(m, m, m, m);\n"
 	"}\n"
 	"\n"
-	"/* 8b - Stabilisation temporelle en amont (avant Ridge/Prune) */\n"
+	"/* 8b - Stabilisation temporelle en amont (voisinage 3 px et 7 px) */\n"
 	"float4 PSTempMask(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat cur = image.Sample(textureSampler, v_in.uv).a;\n"
@@ -229,14 +230,17 @@ static const char *EFFECT_SRC =
 	"\tfloat prev_nb = prev;\n"
 	"\tfor (int k = 0; k < 8; k++) {\n"
 	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.0;\n"
-	"\t\tcur_nb = max(cur_nb, image.Sample(textureSampler, v_in.uv + d).a);\n"
-	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d).a);\n"
+	"\t\tfloat2 d1 = float2(cos(ang), sin(ang)) * texel_full * 3.0;\n"
+	"\t\tfloat2 d2 = float2(cos(ang), sin(ang)) * texel_full * 7.0;\n"
+	"\t\tcur_nb = max(cur_nb, image.Sample(textureSampler, v_in.uv + d1).a);\n"
+	"\t\tcur_nb = max(cur_nb, image.Sample(textureSampler, v_in.uv + d2).a);\n"
+	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d1).a);\n"
+	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d2).a);\n"
 	"\t}\n"
-	"\tfloat near_cur = smoothstep(0.05, 0.30, cur_nb);\n"
-	"\tfloat near_prev = smoothstep(0.05, 0.30, prev_nb);\n"
-	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.18, stab), near_prev);\n"
-	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.12, stab), near_cur);\n"
+	"\tfloat near_cur = smoothstep(0.04, 0.25, cur_nb);\n"
+	"\tfloat near_prev = smoothstep(0.04, 0.25, prev_nb);\n"
+	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.05, stab), near_prev);\n"
+	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.03, stab), near_cur);\n"
 	"\tfloat alpha = cur > prev ? alpha_up : alpha_down;\n"
 	"\tfloat out_m = lerp(prev, cur, alpha);\n"
 	"\treturn float4(out_m, out_m, out_m, out_m);\n"
@@ -331,7 +335,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(c, c, c, c);\n"
 	"}\n"
 	"\n"
-	"/* 14 - Stabilisation temporelle finale (bidirectionnelle + zone morte) */\n"
+	"/* 14 - Stabilisation temporelle finale (voisinage 3 px et 7 px + zone morte) */\n"
 	"float4 PSTemporal(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat dn = image.Sample(textureSampler, v_in.uv).a / dil_p;\n"
@@ -343,19 +347,23 @@ static const char *EFFECT_SRC =
 	"\tfloat prev_nb = prev;\n"
 	"\tfor (int k = 0; k < 8; k++) {\n"
 	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.5;\n"
-	"\t\tfloat ndn = image.Sample(textureSampler, v_in.uv + d).a / dil_p;\n"
-	"\t\tfloat nc = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, ndn);\n"
-	"\t\tcur_nb = max(cur_nb, nc);\n"
-	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d).a);\n"
+	"\t\tfloat2 d1 = float2(cos(ang), sin(ang)) * texel_full * 3.0;\n"
+	"\t\tfloat2 d2 = float2(cos(ang), sin(ang)) * texel_full * 7.0;\n"
+	"\t\tfloat ndn1 = image.Sample(textureSampler, v_in.uv + d1).a / dil_p;\n"
+	"\t\tfloat ndn2 = image.Sample(textureSampler, v_in.uv + d2).a / dil_p;\n"
+	"\t\tfloat nc1 = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, ndn1);\n"
+	"\t\tfloat nc2 = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, ndn2);\n"
+	"\t\tcur_nb = max(cur_nb, max(nc1, nc2));\n"
+	"\t\tprev_nb = max(prev_nb, max(mask_tex.Sample(textureSampler, v_in.uv + d1).a,\n"
+	"\t\t\t\t\t   mask_tex.Sample(textureSampler, v_in.uv + d2).a));\n"
 	"\t}\n"
-	"\tfloat near_cur = smoothstep(0.02, 0.25, cur_nb);\n"
-	"\tfloat near_prev = smoothstep(0.02, 0.25, prev_nb);\n"
-	"\tfloat dead = stab * 0.15 * near_cur * near_prev;\n"
+	"\tfloat near_cur = smoothstep(0.02, 0.22, cur_nb);\n"
+	"\tfloat near_prev = smoothstep(0.02, 0.22, prev_nb);\n"
+	"\tfloat dead = stab * 0.35 * near_cur * near_prev;\n"
 	"\tif (abs(cur - prev) < dead)\n"
 	"\t\treturn float4(prev, prev, prev, prev);\n"
-	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.12, stab), near_prev);\n"
-	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.08, stab), near_cur);\n"
+	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.03, stab), near_prev);\n"
+	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.015, stab), near_cur);\n"
 	"\tfloat alpha = cur > prev ? alpha_up : alpha_down;\n"
 	"\tfloat out_a = lerp(prev, cur, alpha);\n"
 	"\treturn float4(out_a, out_a, out_a, out_a);\n"
@@ -580,23 +588,23 @@ static void of_destroy(void *data)
 
 static void of_defaults(obs_data_t *s)
 {
-	/* violet (0xAABBGGRR) : R=200 G=60 B=255 */
+	/* #c83cff (0xAABBGGRR) : R=200 G=60 B=255 */
 	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
 	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
-	obs_data_set_default_double(s, "hue_tol", 28.0);
-	obs_data_set_default_double(s, "sat_min", 0.20);
-	obs_data_set_default_double(s, "lum_min", 0.10);
-	obs_data_set_default_double(s, "trust", 0.75);
-	obs_data_set_default_double(s, "gap", 20.0);
-	obs_data_set_default_double(s, "align_soft", 0.62);
+	obs_data_set_default_double(s, "hue_tol", 25.0);
+	obs_data_set_default_double(s, "sat_min", 0.30);
+	obs_data_set_default_double(s, "lum_min", 0.25);
+	obs_data_set_default_double(s, "trust", 0.85);
+	obs_data_set_default_double(s, "gap", 10.0);
+	obs_data_set_default_double(s, "align_soft", 0.50);
 	obs_data_set_default_double(s, "bridge", 1.0);
-	obs_data_set_default_double(s, "sigma", 0.90);
-	obs_data_set_default_double(s, "cont", 0.30);
+	obs_data_set_default_double(s, "sigma", 4.0);
+	obs_data_set_default_double(s, "cont", 1.0);
 	obs_data_set_default_double(s, "lmin", 10.0);
-	obs_data_set_default_double(s, "thick", 4.0);
-	obs_data_set_default_double(s, "soft", 0.12);
-	obs_data_set_default_double(s, "stab", 0.75);
+	obs_data_set_default_double(s, "thick", 2.5);
+	obs_data_set_default_double(s, "soft", 0.40);
 	obs_data_set_default_double(s, "strength", 1.0);
+	obs_data_set_default_double(s, "stab", 1.0);
 	obs_data_set_default_bool(s, "debug", false);
 }
 
@@ -842,6 +850,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v14 charge");
+	blog(LOG_INFO, "[outline-smooth] v15 charge");
 	return true;
 }
