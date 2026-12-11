@@ -1,10 +1,11 @@
 /*
- * Valorant Outline Smooth v13 - filtre video OBS (GPU)
+ * Valorant Outline Smooth v14 - filtre video OBS (GPU)
  *
- * Basé sur la v12 (detection par teinte + rejet des smokes + liaison alignee
- * + extraction de la ligne centrale pour une epaisseur uniforme), avec ajout
- * d'une passe de stabilisation temporelle (anti-clignotement) sensible au
- * voisinage spatial pour eviter toute trainee lors des mouvements rapides.
+ * Basé sur la v13, avec stabilisation temporelle a DEUX etages :
+ * 1) TempMask (apres Compose) : stabilise le masque avant Ridge/Prune.
+ * 2) Temporal (avant Final)  : stabilisation bidirectionnelle (haut + bas)
+ *    avec zone morte anti-scintillement, tout en gardant une apparition
+ *    rapide (peek) et une disparition immediate (mouvement rapide / no ghost).
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -217,6 +218,30 @@ static const char *EFFECT_SRC =
 	"\treturn float4(m, m, m, m);\n"
 	"}\n"
 	"\n"
+	"/* 8b - Stabilisation temporelle en amont (avant Ridge/Prune) */\n"
+	"float4 PSTempMask(VertData v_in) : TARGET\n"
+	"{\n"
+	"\tfloat cur = image.Sample(textureSampler, v_in.uv).a;\n"
+	"\tif (stab <= 0.001 || prev_valid < 0.5)\n"
+	"\t\treturn float4(cur, cur, cur, cur);\n"
+	"\tfloat prev = mask_tex.Sample(textureSampler, v_in.uv).a;\n"
+	"\tfloat cur_nb = cur;\n"
+	"\tfloat prev_nb = prev;\n"
+	"\tfor (int k = 0; k < 8; k++) {\n"
+	"\t\tfloat ang = (float)k * 0.78539816;\n"
+	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.0;\n"
+	"\t\tcur_nb = max(cur_nb, image.Sample(textureSampler, v_in.uv + d).a);\n"
+	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d).a);\n"
+	"\t}\n"
+	"\tfloat near_cur = smoothstep(0.05, 0.30, cur_nb);\n"
+	"\tfloat near_prev = smoothstep(0.05, 0.30, prev_nb);\n"
+	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.18, stab), near_prev);\n"
+	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.12, stab), near_cur);\n"
+	"\tfloat alpha = cur > prev ? alpha_up : alpha_down;\n"
+	"\tfloat out_m = lerp(prev, cur, alpha);\n"
+	"\treturn float4(out_m, out_m, out_m, out_m);\n"
+	"}\n"
+	"\n"
 	"/* 9 et 10 - Flou gaussien separable (pleine res) */\n"
 	"float4 PSBlur(VertData v_in) : TARGET\n"
 	"{\n"
@@ -306,7 +331,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(c, c, c, c);\n"
 	"}\n"
 	"\n"
-	"/* 14 - Stabilisation temporelle (anti-clignotement sans trainee) */\n"
+	"/* 14 - Stabilisation temporelle finale (bidirectionnelle + zone morte) */\n"
 	"float4 PSTemporal(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat dn = image.Sample(textureSampler, v_in.uv).a / dil_p;\n"
@@ -314,17 +339,23 @@ static const char *EFFECT_SRC =
 	"\tif (stab <= 0.001 || prev_valid < 0.5)\n"
 	"\t\treturn float4(cur, cur, cur, cur);\n"
 	"\tfloat prev = mask_tex.Sample(textureSampler, v_in.uv).a;\n"
-	"\tfloat nb_max = cur;\n"
+	"\tfloat cur_nb = cur;\n"
+	"\tfloat prev_nb = prev;\n"
 	"\tfor (int k = 0; k < 8; k++) {\n"
 	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.0;\n"
+	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.5;\n"
 	"\t\tfloat ndn = image.Sample(textureSampler, v_in.uv + d).a / dil_p;\n"
 	"\t\tfloat nc = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, ndn);\n"
-	"\t\tnb_max = max(nb_max, nc);\n"
+	"\t\tcur_nb = max(cur_nb, nc);\n"
+	"\t\tprev_nb = max(prev_nb, mask_tex.Sample(textureSampler, v_in.uv + d).a);\n"
 	"\t}\n"
-	"\tfloat alpha_up = lerp(1.0, 0.55, stab);\n"
-	"\tfloat near_factor = smoothstep(0.02, 0.25, nb_max);\n"
-	"\tfloat alpha_down = lerp(0.95, 1.0 - stab, near_factor);\n"
+	"\tfloat near_cur = smoothstep(0.02, 0.25, cur_nb);\n"
+	"\tfloat near_prev = smoothstep(0.02, 0.25, prev_nb);\n"
+	"\tfloat dead = stab * 0.15 * near_cur * near_prev;\n"
+	"\tif (abs(cur - prev) < dead)\n"
+	"\t\treturn float4(prev, prev, prev, prev);\n"
+	"\tfloat alpha_up = lerp(0.95, lerp(1.0, 0.12, stab), near_prev);\n"
+	"\tfloat alpha_down = lerp(0.95, lerp(1.0, 0.08, stab), near_cur);\n"
 	"\tfloat alpha = cur > prev ? alpha_up : alpha_down;\n"
 	"\tfloat out_a = lerp(prev, cur, alpha);\n"
 	"\treturn float4(out_a, out_a, out_a, out_a);\n"
@@ -348,6 +379,7 @@ static const char *EFFECT_SRC =
 	"technique JBox { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSJBox(v_in); } }\n"
 	"technique Bridge { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBridge(v_in); } }\n"
 	"technique Compose { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCompose(v_in); } }\n"
+	"technique TempMask { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSTempMask(v_in); } }\n"
 	"technique Blur { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBlur(v_in); } }\n"
 	"technique Feat { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeat(v_in); } }\n"
 	"technique Ridge { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSRidge(v_in); } }\n"
@@ -407,7 +439,7 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->dil_p = erff(1.0f / (2.0f * 1.41421356f * sd));
 	d->dil_r = expf(-((th * 0.5f) * (th * 0.5f)) / (2.0f * sd * sd));
 	d->soft = clampf(u->soft, 0.01f, 0.5f);
-	d->stab = clampf(u->stab, 0.0f, 0.95f);
+	d->stab = clampf(u->stab, 0.0f, 1.0f);
 	d->strength = clampf(u->strength, 0.0f, 1.0f);
 }
 /*DERIVE_END*/
@@ -415,10 +447,11 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 struct outline_filter {
 	obs_source_t *source;
 	gs_effect_t *effect;
-	gs_texrender_t *tr_full;            /* pleine res 8 bits : image + masque brut */
+	gs_texrender_t *tr_full;               /* pleine res 8 bits : image + masque brut */
 	gs_texrender_t *tr_h1, *tr_h2, *tr_h3; /* demi res 16F */
 	gs_texrender_t *tr_f1, *tr_f2, *tr_f3; /* pleine res 16F */
-	gs_texrender_t *tr_prev;            /* pleine res 16F : masque stabilise frame N-1 */
+	gs_texrender_t *tr_prev_raw;           /* pleine res 16F : masque Compose frame N-1 */
+	gs_texrender_t *tr_prev;               /* pleine res 16F : masque final stabilise frame N-1 */
 	bool has_prev;
 	bool prev_valid;
 	uint32_t prev_w, prev_h;
@@ -513,6 +546,7 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 	f->tr_f1 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	f->tr_f2 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	f->tr_f3 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	f->tr_prev_raw = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	f->tr_prev = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	obs_leave_graphics();
 	of_update(f, settings);
@@ -538,6 +572,7 @@ static void of_destroy(void *data)
 	destroy_tr(f->tr_f1);
 	destroy_tr(f->tr_f2);
 	destroy_tr(f->tr_f3);
+	destroy_tr(f->tr_prev_raw);
 	destroy_tr(f->tr_prev);
 	obs_leave_graphics();
 	bfree(f);
@@ -560,7 +595,7 @@ static void of_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "lmin", 10.0);
 	obs_data_set_default_double(s, "thick", 4.0);
 	obs_data_set_default_double(s, "soft", 0.12);
-	obs_data_set_default_double(s, "stab", 0.70);
+	obs_data_set_default_double(s, "stab", 0.75);
 	obs_data_set_default_double(s, "strength", 1.0);
 	obs_data_set_default_bool(s, "debug", false);
 }
@@ -587,7 +622,7 @@ static obs_properties_t *of_properties(void *data)
 	obs_properties_add_float_slider(p, "thick", "11 - Épaisseur du trait (px)", 1.0, 8.0, 0.05);
 	obs_properties_add_float_slider(p, "soft", "12 - Douceur des bords", 0.01, 0.4, 0.005);
 	obs_properties_add_float_slider(p, "strength", "13 - Opacité", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "stab", "14 - Anti-clignotement (stabilisation)", 0.0, 0.95, 0.01);
+	obs_properties_add_float_slider(p, "stab", "14 - Anti-clignotement (stabilisation)", 0.0, 1.0, 0.01);
 	obs_properties_add_color(p, "out_color", "Couleur du contour affiché");
 	obs_properties_add_bool(p, "debug", "Afficher le masque (réglage)");
 	return p;
@@ -666,7 +701,7 @@ static void of_render(void *data, gs_effect_t *unused)
 	(void)unused;
 	struct outline_filter *f = data;
 	if (!f->effect || !f->tr_full || !f->tr_h1 || !f->tr_h2 || !f->tr_h3 || !f->tr_f1 || !f->tr_f2 ||
-	    !f->tr_f3 || !f->tr_prev || !f->p_image || !f->p_mask) {
+	    !f->tr_f3 || !f->tr_prev_raw || !f->tr_prev || !f->p_image || !f->p_mask) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -734,14 +769,23 @@ static void of_render(void *data, gs_effect_t *unused)
 	if (!draw_pass(f, f->tr_h2, dm.hw, dm.hh, tex_of(f->tr_h1), tex_of(f->tr_h3), "Bridge", &dm, &dm.zero))
 		goto fail;
 
-	/* Pleine resolution */
+	/* Pleine resolution : Compose + stabilisation amont */
 	if (!draw_pass(f, f->tr_f1, w, h, full, tex_of(f->tr_h2), "Compose", &dm, &dm.zero))
 		goto fail;
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), NULL, "Blur", &dm, &blur_h))
+	gs_texture_t *prev_raw_tex = f->prev_valid ? tex_of(f->tr_prev_raw) : tex_of(f->tr_f1);
+	if (!prev_raw_tex)
+		prev_raw_tex = tex_of(f->tr_f1);
+	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), prev_raw_tex, "TempMask", &dm, &dm.zero))
+		goto fail;
+	gs_texrender_t *tmp_raw = f->tr_prev_raw;
+	f->tr_prev_raw = f->tr_f2;
+	f->tr_f2 = tmp_raw;
+
+	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_prev_raw), NULL, "Blur", &dm, &blur_h))
 		goto fail;
 	if (!draw_pass(f, f->tr_f3, w, h, tex_of(f->tr_f2), NULL, "Blur", &dm, &blur_v))
 		goto fail;
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), tex_of(f->tr_f3), "Feat", &dm, &dm.zero))
+	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_prev_raw), tex_of(f->tr_f3), "Feat", &dm, &dm.zero))
 		goto fail;
 	if (!draw_pass(f, f->tr_f1, w, h, tex_of(f->tr_f2), tex_of(f->tr_h1), "Ridge", &dm, &dm.zero))
 		goto fail;
@@ -752,14 +796,13 @@ static void of_render(void *data, gs_effect_t *unused)
 	if (!draw_pass(f, f->tr_f1, w, h, tex_of(f->tr_f2), NULL, "Blur", &dm, &dil_v))
 		goto fail;
 
-	/* Stabilisation temporelle : passe toujours une texture valide pour mask_tex */
+	/* Stabilisation temporelle finale */
 	gs_texture_t *prev_tex = f->prev_valid ? tex_of(f->tr_prev) : tex_of(f->tr_f1);
 	if (!prev_tex)
 		prev_tex = tex_of(f->tr_f1);
 	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), prev_tex, "Temporal", &dm, &dm.zero))
 		goto fail;
 
-	/* Echange ping-pong O(1) : tr_prev contient desormais le masque stabilise */
 	gs_texrender_t *tmp = f->tr_prev;
 	f->tr_prev = f->tr_f2;
 	f->tr_f2 = tmp;
@@ -799,6 +842,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v13 charge");
+	blog(LOG_INFO, "[outline-smooth] v14 charge");
 	return true;
 }
