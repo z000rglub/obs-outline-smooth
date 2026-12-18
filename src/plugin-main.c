@@ -1,11 +1,10 @@
 /*
- * Valorant Outline Smooth v19 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v20 - filtre video OBS (GPU, optimise)
  *
- * - Resolution d'analyse reglable (Pleine / Moitie x4 / Quart x16) pour
- *   supprimer l'encoding overload en jeu.
- * - Carte d'activite (quart de res) : ne calcule rien hors des contours.
- * - Cadence exacte de mise a jour du contour jusqu'a 360 FPS.
- * - Sliders simplifies et regroupes par fonction.
+ * - Liaison alignee + liaison courbe/angles dans PSBridge (comble les trous
+ *   tete <-> cou <-> epaules sans cout GPU supplementaire).
+ * - Resolution d'analyse reglable (Moitie x4 par defaut = pas d'overload).
+ * - Carte d'activite (quart de res) + cadence exacte jusqu'a 360 FPS.
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -230,12 +229,13 @@ static const char *EFFECT_SRC =
 	"\treturn smoothstep(align_lo, align_hi, al);\n"
 	"}\n"
 	"\n"
-	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES */\n"
+	"/* 7 - Liaison des interruptions : morceaux alignes + courbes/angles (cou, tete) */\n"
 	"float4 PSBridge(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
 	"\t\treturn float4(0.0, 0.0, 0.0, 0.0);\n"
 	"\tfloat best = 0.0;\n"
+	"\tfloat best_curv = 0.0;\n"
 	"\tfor (int k = 0; k < 6; k++) {\n"
 	"\t\tfloat ang = (float)k * 0.52359878;\n"
 	"\t\tfloat2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
@@ -243,17 +243,25 @@ static const char *EFFECT_SRC =
 	"\t\tfloat s2a = sin(2.0 * ang);\n"
 	"\t\tfloat a = 0.0;\n"
 	"\t\tfloat b = 0.0;\n"
+	"\t\tfloat ar = 0.0;\n"
+	"\t\tfloat br = 0.0;\n"
 	"\t\tfor (int i = 1; i <= 6; i++) {\n"
 	"\t\t\tfloat fi = (float)i;\n"
 	"\t\t\tfloat4 p = image.SampleLevel(textureSampler, v_in.uv + dir * fi, 0.0);\n"
 	"\t\t\tfloat4 q = image.SampleLevel(textureSampler, v_in.uv - dir * fi, 0.0);\n"
 	"\t\t\ta = max(a, p.a * align_w(p.rgb, c2a, s2a));\n"
 	"\t\t\tb = max(b, q.a * align_w(q.rgb, c2a, s2a));\n"
+	"\t\t\tif (i <= 4) {\n"
+	"\t\t\t\tar = max(ar, p.a);\n"
+	"\t\t\t\tbr = max(br, q.a);\n"
+	"\t\t\t}\n"
 	"\t\t}\n"
 	"\t\tbest = max(best, min(a, b));\n"
+	"\t\tbest_curv = max(best_curv, min(ar, br));\n"
 	"\t}\n"
+	"\tfloat br_val = max(best, best_curv * 0.70);\n"
 	"\tfloat rej = mask_tex.SampleLevel(textureSampler, v_in.uv, 0.0).g;\n"
-	"\treturn float4(best * bridge, rej, 0.0, 0.0);\n"
+	"\treturn float4(br_val * bridge, rej, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
 	"/* 8 - Composition du masque */\n"
@@ -719,9 +727,9 @@ static void of_defaults(obs_data_t *s)
 {
 	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
 	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
-	obs_data_set_default_double(s, "detect", 0.50);
+	obs_data_set_default_double(s, "detect", 0.60);
 	obs_data_set_default_double(s, "clean", 0.60);
-	obs_data_set_default_double(s, "recon", 0.50);
+	obs_data_set_default_double(s, "recon", 0.65);
 	obs_data_set_default_double(s, "smooth", 0.30);
 	obs_data_set_default_double(s, "thick", 4.0);
 	obs_data_set_default_double(s, "stab", 0.70);
@@ -1053,6 +1061,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v19 charge");
+	blog(LOG_INFO, "[outline-smooth] v20 charge");
 	return true;
 }
