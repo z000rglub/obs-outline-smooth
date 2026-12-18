@@ -1,34 +1,11 @@
 /*
- * Valorant Outline Smooth v18 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v19 - filtre video OBS (GPU, optimise)
  *
- * Calibre ET verifie sur de vraies images Valorant : le contour ennemi est un
- * trait d'environ 1 pixel, souvent sombre ou pale (lavande), interrompu.
- *
- * Idee centrale : au lieu d'epaissir ce qui est detecte (ce qui donne de
- * grosses taches aux epaules et aux coudes), on extrait la LIGNE CENTRALE de
- * chaque trait, puis on la redessine avec UNE epaisseur unique reglable.
- * Resultat : meme epaisseur partout (tete = epaules = coudes).
- *
- *  Detect   : detection par TEINTE (angle de couleur) + saturation minimale
- *  Pool/Trust/RejDil : rejet des zones PLEINES (smokes, bulles)
- *  Grad/JBox: orientation de chaque trait
- *  Bridge   : liaison des interruptions entre morceaux ALIGNES
- *  Compose/Blur/Feat : masque binaire, lissage, fonction de crete
- *  Ridge    : ligne centrale (maximum local perpendiculaire au trait)
- *  Prune    : suppression des fragments trop courts
- *  Temporal : stabilite temporelle (anti-clignotement), adaptative au
- *             mouvement : lissage fort quand le trait ne fait que scintiller,
- *             mise a jour immediate quand le personnage bouge (pas de traine)
- *  Blur x2 + Final : epaisseur exacte, bords doux, dessin sur l'image
- *
- * La stabilite temporelle est reglable (0 = desactivee).
- *
- * OPTIMISATIONS (v18) :
- *  - carte d'activite : les passes couteuses ne calculent RIEN en dehors de la
- *    zone proche des traits detectes (le contour occupe 1 a 5 % de l'image) ;
- *    le resultat est identique, le cout est proportionnel a la zone utile ;
- *  - limite d'analyses par seconde : si OBS tourne a 240 images/s, le contour
- *    n'est recalcule que 60 fois/s ; l'image du jeu, elle, reste a jour.
+ * - Resolution d'analyse reglable (Pleine / Moitie x4 / Quart x16) pour
+ *   supprimer l'encoding overload en jeu.
+ * - Carte d'activite (quart de res) : ne calcule rien hors des contours.
+ * - Cadence exacte de mise a jour du contour jusqu'a 360 FPS.
+ * - Sliders simplifies et regroupes par fonction.
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -41,7 +18,11 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_AUTHOR("you")
 
-const char *obs_module_name(void) { return "Valorant Outline Smooth"; }
+const char *obs_module_name(void)
+{
+	return "Valorant Outline Smooth";
+}
+
 const char *obs_module_description(void)
 {
 	return "Contour continu et d'epaisseur uniforme des personnages (sortie stream uniquement)";
@@ -55,6 +36,8 @@ static const char *EFFECT_SRC =
 	"uniform float2 texel;\n"
 	"uniform float2 texel_full;\n"
 	"uniform float2 texel_q;\n"
+	"uniform float2 texel_src;\n"
+	"uniform float down_s;\n"
 	"uniform float act_step;\n"
 	"uniform float2 blur_dir;\n"
 	"uniform float4 target_color;\n"
@@ -101,8 +84,7 @@ static const char *EFFECT_SRC =
 	"\treturn o;\n"
 	"}\n"
 	"\n"
-	"/* 1 - Detection par TEINTE (angle de couleur) + saturation minimale :\n"
-	" * independante de la luminosite, retrouve les parties sombres ET pales. */\n"
+	"/* 1 - Detection par TEINTE (angle de couleur) + saturation minimale */\n"
 	"float4 PSDetect(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat4 o = image.Sample(textureSampler, v_in.uv);\n"
@@ -123,6 +105,21 @@ static const char *EFFECT_SRC =
 	"\treturn float4(o.rgb, val);\n"
 	"}\n"
 	"\n"
+	"/* 1b - Reduction de la resolution d'analyse (s x s pixels -> 1, maximum) */\n"
+	"float4 PSDown(VertData v_in) : TARGET\n"
+	"{\n"
+	"\tfloat m = 0.0;\n"
+	"\tfor (int y = 0; y < 4; y++) {\n"
+	"\t\tfor (int x = 0; x < 4; x++) {\n"
+	"\t\t\tif ((float)x < down_s && (float)y < down_s) {\n"
+	"\t\t\t\tfloat2 o = (float2((float)x, (float)y) + 0.5 - 0.5 * down_s) * texel_src;\n"
+	"\t\t\t\tm = max(m, image.SampleLevel(textureSampler, v_in.uv + o, 0.0).a);\n"
+	"\t\t\t}\n"
+	"\t\t}\n"
+	"\t}\n"
+	"\treturn float4(0.0, 0.0, 0.0, m);\n"
+	"}\n"
+	"\n"
 	"/* 2 - Reduction x2 : moyenne (r) et maximum (g) de 2x2 pixels */\n"
 	"float4 PSPool(VertData v_in) : TARGET\n"
 	"{\n"
@@ -136,8 +133,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(avg, mxv, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
-	"/* 2b - Carte d'activite (quart de resolution) : ou y a-t-il des traits ?\n"
-	" * Les passes couteuses ne calculent rien en dehors de cette zone. */\n"
+	"/* 2b - Carte d'activite (quart de resolution d'analyse) */\n"
 	"float4 PSActInit(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat2 o = texel * 0.5;\n"
@@ -164,7 +160,6 @@ static const char *EFFECT_SRC =
 	"/* 3 - Zones PLEINES (smokes, bulles) : densite locale elevee */\n"
 	"float4 PSTrust(VertData v_in) : TARGET\n"
 	"{\n"
-	"\t/* zone sans aucun trait a proximite : rien a calculer */\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
 	"\t\treturn float4(0.0, 0.0, 0.0, 0.0);\n"
 	"\tfloat dens = image.SampleLevel(textureSampler, v_in.uv, 0.0).r;\n"
@@ -206,9 +201,9 @@ static const char *EFFECT_SRC =
 	"{\n"
 	"\tfloat t = image.Sample(textureSampler, v_in.uv).r;\n"
 	"\tfloat gx = (image.Sample(textureSampler, v_in.uv + float2(texel.x, 0.0)).r -\n"
-	"\t\t    image.Sample(textureSampler, v_in.uv - float2(texel.x, 0.0)).r) * 0.5;\n"
+	"\t\t image.Sample(textureSampler, v_in.uv - float2(texel.x, 0.0)).r) * 0.5;\n"
 	"\tfloat gy = (image.Sample(textureSampler, v_in.uv + float2(0.0, texel.y)).r -\n"
-	"\t\t    image.Sample(textureSampler, v_in.uv - float2(0.0, texel.y)).r) * 0.5;\n"
+	"\t\t image.Sample(textureSampler, v_in.uv - float2(0.0, texel.y)).r) * 0.5;\n"
 	"\treturn float4(gx * gx, gy * gy, gx * gy, t);\n"
 	"}\n"
 	"\n"
@@ -235,8 +230,7 @@ static const char *EFFECT_SRC =
 	"\treturn smoothstep(align_lo, align_hi, al);\n"
 	"}\n"
 	"\n"
-	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES\n"
-	" * (dans le prolongement l'un de l'autre), jamais entre deux traits paralleles */\n"
+	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES */\n"
 	"float4 PSBridge(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
@@ -262,8 +256,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(best * bridge, rej, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
-	"/* 8 - Composition du masque (pleine res) : trait detecte hors zones rejetees\n"
-	" * + liaisons, rendu binaire (traits fins et epais a egalite) */\n"
+	"/* 8 - Composition du masque */\n"
 	"float4 PSCompose(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat m0 = image.Sample(textureSampler, v_in.uv).a;\n"
@@ -273,7 +266,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(m, m, m, m);\n"
 	"}\n"
 	"\n"
-	"/* 9 et 10 - Flou gaussien separable (pleine res) */\n"
+	"/* 9 et 10 - Flou gaussien separable */\n"
 	"float4 PSBlur(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
@@ -290,8 +283,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(b, b, b, b);\n"
 	"}\n"
 	"\n"
-	"/* 11 - Fonction de crete : trait fin = son flou ; trait epais = distance au\n"
-	" * bord (crete nette au milieu). r = filtre de sensibilite, a = F */\n"
+	"/* 11 - Fonction de crete */\n"
 	"float4 PSFeat(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat b = mask_tex.Sample(textureSampler, v_in.uv).r * gain;\n"
@@ -313,7 +305,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(gate, f, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
-	"/* 12 - Ligne centrale : maximum local PERPENDICULAIREMENT au trait */\n"
+	"/* 12 - Ligne centrale */\n"
 	"float4 PSRidge(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat4 ft = image.Sample(textureSampler, v_in.uv);\n"
@@ -347,7 +339,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(c, c, c, c);\n"
 	"}\n"
 	"\n"
-	"/* 13 - Elimine les fragments trop courts (points parasites) */\n"
+	"/* 13 - Elimine les fragments trop courts */\n"
 	"float4 PSPrune(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat c0 = image.Sample(textureSampler, v_in.uv).r;\n"
@@ -370,11 +362,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(c, c, c, c);\n"
 	"}\n"
 	"\n"
-	"/* 12b - Stabilite temporelle de la LIGNE CENTRALE (pleine res).\n"
-	" * image = ligne centrale de cette image, mask_tex = ligne stabilisee de\n"
-	" * l'image precedente. Moyenne temporelle forte quand le trait ne fait que\n"
-	" * \"scintiller\" (deplacement <= 1 px) ; mise a jour immediate quand il bouge\n"
-	" * vraiment (compare les deux versions floutees) : pas de traine. */\n"
+	"/* 12b - Stabilite temporelle de la LIGNE CENTRALE */\n"
 	"float4 PSTemporal(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat cur = image.Sample(textureSampler, v_in.uv).r;\n"
@@ -414,6 +402,7 @@ static const char *EFFECT_SRC =
 	"}\n"
 	"\n"
 	"technique Detect { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetect(v_in); } }\n"
+	"technique Down { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDown(v_in); } }\n"
 	"technique Pool { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPool(v_in); } }\n"
 	"technique ActInit { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSActInit(v_in); } }\n"
 	"technique ActDil { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSActDil(v_in); } }\n"
@@ -432,8 +421,14 @@ static const char *EFFECT_SRC =
 
 /*DERIVE_BEGIN*/
 struct user_settings {
-	float hue_tol, sat_min, lum_min, trust, gap, align_soft, bridge, sigma, cont, lmin, thick, soft, strength;
-	float stab, react;
+	float detect;
+	float clean;
+	float recon;
+	float smooth;
+	float thick;
+	float stab;
+	float soft, strength;
+	float scale;
 };
 
 struct derived {
@@ -442,34 +437,57 @@ struct derived {
 	float dil_step, dil_p, dil_r, soft, strength;
 	float tmp_a60, tmp_k0, tmp_k1;
 	float act_n, act_radius;
+	float scale;
 };
 
-static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static float lerpf(float a, float b, float t)
+{
+	return a + (b - a) * t;
+}
+
+static float clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
 
 static void compute_derived(const struct user_settings *u, struct derived *d)
 {
 	const float deg2rad = 0.017453292519943295f;
-	float tol = clampf(u->hue_tol, 3.0f, 80.0f);
+	float s = clampf(u->scale, 1.0f, 4.0f);
+	d->scale = s;
+
+	float det = clampf(u->detect, 0.0f, 1.0f);
+	float tol = lerpf(12.0f, 44.0f, det);
 	d->hue_c0 = cosf(tol * deg2rad);
 	d->hue_c1 = cosf(tol * 0.5f * deg2rad);
-	d->sat_min = clampf(u->sat_min, 0.0f, 0.8f);
-	d->lum_min = clampf(u->lum_min, 0.0f, 0.8f);
-	d->fill_lo = lerpf(0.70f, 0.40f, clampf(u->trust, 0.0f, 1.0f));
-	float gap = clampf(u->gap, 0.0f, 40.0f);
-	d->gap_step = gap / 12.0f; /* demi-res, 6 pas par cote */
-	d->bridge = gap < 0.5f ? 0.0f : clampf(u->bridge, 0.0f, 1.0f);
-	d->align_lo = lerpf(0.80f, 0.40f, clampf(u->align_soft, 0.0f, 1.0f));
+	d->sat_min = lerpf(0.30f, 0.10f, det);
+	d->lum_min = lerpf(0.16f, 0.04f, det);
+
+	float cl = clampf(u->clean, 0.0f, 1.0f);
+	d->fill_lo = lerpf(0.70f, 0.40f, lerpf(0.4f, 1.0f, cl));
+	float lmin = cl * 16.667f;
+	d->prune_step = lmin / 5.0f / s;
+
+	float rc = clampf(u->recon, 0.0f, 1.0f);
+	float gap = rc * 40.0f;
+	d->gap_step = gap / 12.0f / s;
+	d->bridge = gap < 0.5f ? 0.0f : 1.0f;
+	d->align_lo = lerpf(0.80f, 0.40f, lerpf(0.30f, 0.94f, rc));
 	d->align_hi = d->align_lo + 0.30f;
-	float sigma = clampf(u->sigma, 0.3f, 4.0f);
-	d->blur_step = sigma / 1.6f;
-	d->gain = sigma * 2.5f > 1.0f ? sigma * 2.5f : 1.0f;
-	d->rho = 1.5f * sigma + 1.0f + 2.0f;
-	d->ridge_eps = lerpf(0.01f, 0.12f, clampf(u->cont, 0.0f, 1.0f));
+
+	float sm = clampf(u->smooth, 0.0f, 1.0f);
+	float sigma = lerpf(0.45f, 2.0f, sm);
+	float sig_a = sigma / s;
+	if (sig_a < 0.45f)
+		sig_a = 0.45f;
+	d->blur_step = sig_a / 1.6f;
+	d->gain = sig_a * 2.5f > 1.0f ? sig_a * 2.5f : 1.0f;
+	d->rho = 1.5f * sig_a + 1.0f + 2.0f;
+	d->ridge_eps = lerpf(0.01f, 0.12f, sm);
 	d->gate0 = 0.195f;
-	d->prune_step = clampf(u->lmin, 0.0f, 60.0f) / 5.0f;
-	/* epaisseur : la valeur affichee correspond a la largeur reelle mesuree */
+
 	float th = clampf(u->thick, 1.0f, 8.0f) - 1.0f;
+	th = th / s;
 	if (th < 0.3f)
 		th = 0.3f;
 	float sd = th * 0.35f > 0.6f ? th * 0.35f : 0.6f;
@@ -478,17 +496,17 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->dil_r = expf(-((th * 0.5f) * (th * 0.5f)) / (2.0f * sd * sd));
 	d->soft = clampf(u->soft, 0.01f, 0.5f);
 	d->strength = clampf(u->strength, 0.0f, 1.0f);
-	/* stabilite temporelle : taux de mise a jour par image a 60 images/s */
-	d->tmp_a60 = powf(0.10f, clampf(u->stab, 0.0f, 1.0f));
-	d->tmp_k0 = lerpf(0.40f, 0.10f, clampf(u->react, 0.0f, 1.0f));
+
+	float st = clampf(u->stab, 0.0f, 1.0f);
+	d->tmp_a60 = powf(0.10f, st);
+	d->tmp_k0 = lerpf(0.40f, 0.10f, lerpf(0.9f, 0.3f, st));
 	d->tmp_k1 = d->tmp_k0 + 0.35f;
-	/* carte d'activite : rayon (en pixels) autour des traits detectes ou les
-	 * passes doivent calculer = liaison + flou + crete + dilatation + marge */
-	float gap_eff = d->bridge > 0.0f ? gap : 0.0f;
-	float radius = gap_eff + 2.5f * sigma + d->rho + 2.5f * sd + 8.0f;
+
+	float radius_a = (d->bridge > 0.0f ? gap / s : 0.0f) + 2.5f * sig_a + d->rho + 2.5f * sd + 8.0f / s + 4.0f;
+	float radius = radius_a * s;
 	if (radius < 24.0f)
 		radius = 24.0f;
-	float rq = ceilf(radius / 4.0f); /* en pixels du quart de resolution */
+	float rq = ceilf(radius / (4.0f * s));
 	int n = 1;
 	while (((int)powf(3.0f, (float)n) - 1) / 2 < (int)rq && n < 4)
 		n++;
@@ -496,26 +514,24 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->act_radius = radius;
 }
 
-/* Horloge : (1) plusieurs rendus de la MEME image (apercu, sortie...) ne
- * recalculent rien ; (2) limite d'analyses par seconde ; (3) taux de lissage
- * temporel converti pour etre independant du nombre d'images par seconde. */
 struct clock_state {
 	uint64_t last_ft;
 	uint64_t last_an;
+	double next_due;
 	int hist_valid;
 	float a_eff;
 };
 
-/* Retourne 1 s'il faut (re)calculer le contour maintenant. `force` : le cache
- * du contour n'est pas utilisable (premier rendu, changement de taille...). */
-static int clock_step(struct clock_state *c, uint64_t ft, int stab_on, float a60, float max_fps, int force)
+static int clock_step(struct clock_state *c, uint64_t ft, uint64_t frame_ns, int stab_on, float a60, float rate_hz,
+		      int force)
 {
 	if (ft == c->last_ft && !force)
 		return 0;
 	c->last_ft = ft;
-	if (!force && max_fps > 0.5f && c->last_an != 0 && ft > c->last_an) {
-		double interval = 1e9 / (double)max_fps * 0.9;
-		if ((double)(ft - c->last_an) < interval)
+	double interval = rate_hz > 0.5f ? 1e9 / (double)rate_hz : 0.0;
+	if (!force && interval > 0.0 && c->last_an != 0 && ft > c->last_an) {
+		double tol = (double)frame_ns * 0.5;
+		if ((double)ft + tol < c->next_due)
 			return 0;
 	}
 	float dt = 1.0f / 60.0f;
@@ -525,9 +541,13 @@ static int clock_step(struct clock_state *c, uint64_t ft, int stab_on, float a60
 		dt = (float)((double)(ft - c->last_an) * 1e-9);
 	if (dt > 0.25f)
 		c->hist_valid = 0;
+	if (interval > 0.0) {
+		if (c->last_an == 0 || force || (double)ft > c->next_due + interval)
+			c->next_due = (double)ft + interval;
+		else
+			c->next_due += interval;
+	}
 	c->last_an = ft;
-	/* le taux est defini a 60 images/s : on le convertit pour que la duree de
-	 * lissage soit la meme quel que soit le nombre d'images par seconde */
 	float k = clampf(dt * 60.0f, 0.05f, 6.0f);
 	c->a_eff = stab_on ? 1.0f - powf(1.0f - a60, k) : 1.0f;
 	return 1;
@@ -537,13 +557,14 @@ static int clock_step(struct clock_state *c, uint64_t ft, int stab_on, float a60
 struct outline_filter {
 	obs_source_t *source;
 	gs_effect_t *effect;
-	gs_texrender_t *tr_full;               /* pleine res 8 bits : image + masque brut */
-	gs_texrender_t *tr_h1, *tr_h2, *tr_h3; /* demi res 16F */
-	gs_texrender_t *tr_f1, *tr_f2, *tr_f3; /* pleine res R16F (1 canal) */
-	gs_texrender_t *tr_ft;                 /* pleine res RG16F : crete (porte, F) */
-	gs_texrender_t *tr_hist[2];            /* historique temporel (pleine res 16F) */
-	gs_texrender_t *tr_q0, *tr_q1;         /* carte d'activite (quart de res 16F) */
-	gs_texrender_t *tr_out;                /* contour calcule (cache, pleine res 16F) */
+	gs_texrender_t *tr_full;
+	gs_texrender_t *tr_down;
+	gs_texrender_t *tr_h1, *tr_h2, *tr_h3;
+	gs_texrender_t *tr_f1, *tr_f2, *tr_f3;
+	gs_texrender_t *tr_ft;
+	gs_texrender_t *tr_hist[2];
+	gs_texrender_t *tr_q0, *tr_q1;
+	gs_texrender_t *tr_out;
 	int cache_valid;
 	uint32_t cache_w, cache_h;
 	float max_fps;
@@ -552,7 +573,7 @@ struct outline_filter {
 	struct clock_state clk;
 
 	gs_eparam_t *p_image, *p_mask;
-	gs_eparam_t *p_texel, *p_texel_full, *p_blur_dir;
+	gs_eparam_t *p_texel, *p_texel_full, *p_texel_src, *p_down_s, *p_blur_dir;
 	gs_eparam_t *p_target, *p_out;
 	gs_eparam_t *p_hue_c0, *p_hue_c1, *p_sat_min, *p_lum_min, *p_fill_lo, *p_gap_step, *p_bridge;
 	gs_eparam_t *p_align_lo, *p_align_hi, *p_gain, *p_rho, *p_ridge_eps, *p_gate0, *p_prune_step;
@@ -580,21 +601,16 @@ static void of_update(void *data, obs_data_t *s)
 	vec4_from_rgba(&f->out_color, (uint32_t)obs_data_get_int(s, "out_color") | 0xFF000000u);
 
 	struct user_settings u;
-	u.hue_tol = (float)obs_data_get_double(s, "hue_tol");
-	u.sat_min = (float)obs_data_get_double(s, "sat_min");
-	u.lum_min = (float)obs_data_get_double(s, "lum_min");
-	u.trust = (float)obs_data_get_double(s, "trust");
-	u.gap = (float)obs_data_get_double(s, "gap");
-	u.align_soft = (float)obs_data_get_double(s, "align_soft");
-	u.bridge = (float)obs_data_get_double(s, "bridge");
-	u.sigma = (float)obs_data_get_double(s, "sigma");
-	u.cont = (float)obs_data_get_double(s, "cont");
-	u.lmin = (float)obs_data_get_double(s, "lmin");
+	u.detect = (float)obs_data_get_double(s, "detect");
+	u.clean = (float)obs_data_get_double(s, "clean");
+	u.recon = (float)obs_data_get_double(s, "recon");
+	u.smooth = (float)obs_data_get_double(s, "smooth");
 	u.thick = (float)obs_data_get_double(s, "thick");
+	u.stab = (float)obs_data_get_double(s, "stab");
 	u.soft = (float)obs_data_get_double(s, "soft");
 	u.strength = (float)obs_data_get_double(s, "strength");
-	u.stab = (float)obs_data_get_double(s, "stab");
-	u.react = (float)obs_data_get_double(s, "react");
+	long long sc = obs_data_get_int(s, "scale");
+	u.scale = (sc == 1 || sc == 2 || sc == 4) ? (float)sc : 2.0f;
 	f->max_fps = (float)obs_data_get_double(s, "max_fps");
 	compute_derived(&u, &f->d);
 	f->debug = obs_data_get_bool(s, "debug");
@@ -616,6 +632,8 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 		f->p_mask = P("mask_tex");
 		f->p_texel = P("texel");
 		f->p_texel_full = P("texel_full");
+		f->p_texel_src = P("texel_src");
+		f->p_down_s = P("down_s");
 		f->p_blur_dir = P("blur_dir");
 		f->p_target = P("target_color");
 		f->p_out = P("out_color");
@@ -648,10 +666,10 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 	}
 	bfree(err);
 	f->tr_full = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->tr_down = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_h1 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	f->tr_h2 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 	f->tr_h3 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	/* intermediaires pleine resolution : 1 canal (R16F) = 4x moins de memoire et de bande passante */
 	f->tr_f1 = gs_texrender_create(GS_R16F, GS_ZS_NONE);
 	f->tr_f2 = gs_texrender_create(GS_R16F, GS_ZS_NONE);
 	f->tr_f3 = gs_texrender_create(GS_R16F, GS_ZS_NONE);
@@ -680,6 +698,7 @@ static void of_destroy(void *data)
 	if (f->effect)
 		gs_effect_destroy(f->effect);
 	destroy_tr(f->tr_full);
+	destroy_tr(f->tr_down);
 	destroy_tr(f->tr_h1);
 	destroy_tr(f->tr_h2);
 	destroy_tr(f->tr_h3);
@@ -698,24 +717,17 @@ static void of_destroy(void *data)
 
 static void of_defaults(obs_data_t *s)
 {
-	/* violet (0xAABBGGRR) : R=200 G=60 B=255 */
 	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
 	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
-	obs_data_set_default_double(s, "hue_tol", 28.0);
-	obs_data_set_default_double(s, "sat_min", 0.20);
-	obs_data_set_default_double(s, "lum_min", 0.10);
-	obs_data_set_default_double(s, "trust", 0.75);
-	obs_data_set_default_double(s, "gap", 20.0);
-	obs_data_set_default_double(s, "align_soft", 0.62);
-	obs_data_set_default_double(s, "bridge", 1.0);
-	obs_data_set_default_double(s, "sigma", 0.90);
-	obs_data_set_default_double(s, "cont", 0.30);
-	obs_data_set_default_double(s, "lmin", 10.0);
+	obs_data_set_default_double(s, "detect", 0.50);
+	obs_data_set_default_double(s, "clean", 0.60);
+	obs_data_set_default_double(s, "recon", 0.50);
+	obs_data_set_default_double(s, "smooth", 0.30);
 	obs_data_set_default_double(s, "thick", 4.0);
+	obs_data_set_default_double(s, "stab", 0.70);
 	obs_data_set_default_double(s, "soft", 0.12);
 	obs_data_set_default_double(s, "strength", 1.0);
-	obs_data_set_default_double(s, "stab", 0.70);
-	obs_data_set_default_double(s, "react", 0.50);
+	obs_data_set_default_int(s, "scale", 2);
 	obs_data_set_default_double(s, "max_fps", 60.0);
 	obs_data_set_default_bool(s, "debug", false);
 }
@@ -725,39 +737,35 @@ static obs_properties_t *of_properties(void *data)
 	(void)data;
 	obs_properties_t *p = obs_properties_create();
 	obs_properties_add_color(p, "color", "Couleur du contour dans le jeu");
-	obs_properties_add_float_slider(p, "hue_tol", "1 - Tolérance de teinte (°)", 5.0, 70.0, 0.5);
-	obs_properties_add_float_slider(p, "sat_min", "2 - Saturation minimale (haut = ignore les gris)", 0.0, 0.7,
-					0.005);
-	obs_properties_add_float_slider(p, "lum_min", "3 - Luminosité minimale (bas = capte le très sombre)", 0.0, 0.7,
-					0.005);
-	obs_properties_add_float_slider(p, "trust", "4 - Confiance (haut = ignore les petites taches pleines)", 0.0,
-					1.0, 0.005);
-	obs_properties_add_float_slider(p, "gap", "5 - Distance de liaison (px, 0 = off)", 0.0, 40.0, 0.5);
-	obs_properties_add_float_slider(p, "align_soft", "6 - Souplesse d'alignement (haut = relie plus)", 0.0, 1.0,
-					0.005);
-	obs_properties_add_float_slider(p, "bridge", "7 - Force de liaison", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "sigma", "8 - Lissage de la forme (px)", 0.4, 4.0, 0.01);
-	obs_properties_add_float_slider(p, "cont", "9 - Continuité du trait", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "lmin", "10 - Longueur minimale d'un trait (px)", 0.0, 40.0, 0.5);
-	obs_properties_add_float_slider(p, "thick", "11 - Épaisseur du trait (px)", 1.0, 8.0, 0.05);
-	obs_properties_add_float_slider(p, "stab", "12 - Stabilité temporelle (anti-clignotement, 0 = off)", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "react", "13 - Réactivité au mouvement (haut = suit plus vite)", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "soft", "14 - Douceur des bords", 0.01, 0.4, 0.005);
-	obs_properties_add_float_slider(p, "strength", "15 - Opacité", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "max_fps", "16 - Analyses du contour par seconde max (0 = toutes les images)", 0.0, 240.0, 1.0);
+	obs_properties_add_float_slider(p, "detect", "1 - Sensibilité de détection", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "clean", "2 - Nettoyage (smokes & parasites)", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "recon", "3 - Reconstruction des trous (0 = off)", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "smooth", "4 - Lissage & continuité", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "thick", "5 - Épaisseur du trait (px)", 1.0, 8.0, 0.05);
+	obs_properties_add_float_slider(p, "stab", "6 - Anti-clignotement (0 = off)", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "soft", "7 - Douceur des bords", 0.01, 0.4, 0.005);
+	obs_properties_add_float_slider(p, "strength", "8 - Opacité", 0.0, 1.0, 0.005);
+	obs_property_t *sc =
+		obs_properties_add_list(p, "scale", "9 - Résolution d'analyse (performance)", OBS_COMBO_TYPE_LIST,
+					OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(sc, "Pleine (qualité max)", 1);
+	obs_property_list_add_int(sc, "Moitié (x4 plus léger - recommandé)", 2);
+	obs_property_list_add_int(sc, "Quart (x16 plus léger)", 4);
+	obs_properties_add_float_slider(p, "max_fps", "10 - Mises à jour du contour / s (0 = illimité)", 0.0, 360.0,
+					1.0);
 	obs_properties_add_color(p, "out_color", "Couleur du contour affiché");
 	obs_properties_add_bool(p, "debug", "Afficher le masque (réglage)");
 	return p;
 }
 
-/* Re-applique TOUS les parametres : indispensable avant CHAQUE passe,
- * car libobs les efface a la fin de chaque technique. */
 static void apply_params(struct outline_filter *f, const struct vec2 *texel, const struct vec2 *texel_full,
-			 const struct vec2 *texel_q, const struct vec2 *blur_dir)
+			 const struct vec2 *texel_q, const struct vec2 *texel_src, const struct vec2 *blur_dir)
 {
 	const struct derived *d = &f->d;
 	gs_effect_set_vec2(f->p_texel, texel);
 	gs_effect_set_vec2(f->p_texel_full, texel_full);
+	gs_effect_set_vec2(f->p_texel_src, texel_src);
+	gs_effect_set_float(f->p_down_s, d->scale);
 	gs_effect_set_vec2(f->p_blur_dir, blur_dir);
 	gs_effect_set_vec4(f->p_target, &f->target_color);
 	gs_effect_set_vec4(f->p_out, &f->out_color);
@@ -783,18 +791,15 @@ static void apply_params(struct outline_filter *f, const struct vec2 *texel, con
 	gs_effect_set_float(f->p_tmp_a, f->clk.a_eff);
 	gs_effect_set_float(f->p_tmp_k0, d->tmp_k0);
 	gs_effect_set_float(f->p_tmp_k1, d->tmp_k1);
-	struct vec2 tq;
-	vec2_set(&tq, texel_q->x, texel_q->y);
-	gs_effect_set_vec2(f->p_texel_q, &tq);
+	gs_effect_set_vec2(f->p_texel_q, texel_q);
 	gs_effect_set_float(f->p_act_step, f->act_step_cur);
 }
 
 struct dims {
-	uint32_t w, h, hw, hh, qw, qh;
-	struct vec2 texel, texel_full, texel_q, zero;
+	uint32_t w, h, fw, fh, hw, hh, qw, qh;
+	struct vec2 texel, texel_full, texel_q, texel_src, zero;
 };
 
-/* Rend `tech` dans `dst` (dw x dh) en lisant `src` (et `src2` si non nul). */
 static bool draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw, uint32_t dh, gs_texture_t *src,
 		      gs_texture_t *src2, gs_texture_t *act, const char *tech, const struct dims *dm,
 		      const struct vec2 *blur_dir)
@@ -808,7 +813,7 @@ static bool draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw
 	gs_ortho(0.0f, (float)dw, 0.0f, (float)dh, -100.0f, 100.0f);
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	apply_params(f, &dm->texel, &dm->texel_full, &dm->texel_q, blur_dir);
+	apply_params(f, &dm->texel, &dm->texel_full, &dm->texel_q, &dm->texel_src, blur_dir);
 	gs_effect_set_texture(f->p_image, src);
 	if (src2)
 		gs_effect_set_texture(f->p_mask, src2);
@@ -821,16 +826,19 @@ static bool draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw
 	return true;
 }
 
-static gs_texture_t *tex_of(gs_texrender_t *t) { return gs_texrender_get_texture(t); }
+static gs_texture_t *tex_of(gs_texrender_t *t)
+{
+	return gs_texrender_get_texture(t);
+}
 
 static void of_render(void *data, gs_effect_t *unused)
 {
 	(void)unused;
 	struct outline_filter *f = data;
 
-	if (!f->effect || !f->tr_full || !f->tr_h1 || !f->tr_h2 || !f->tr_h3 || !f->tr_f1 || !f->tr_f2 || !f->tr_f3 || !f->tr_ft ||
-	    !f->tr_hist[0] || !f->tr_hist[1] || !f->tr_q0 || !f->tr_q1 || !f->tr_out || !f->p_tmp_a || !f->p_act ||
-	    !f->p_image || !f->p_mask) {
+	if (!f->effect || !f->tr_full || !f->tr_down || !f->tr_h1 || !f->tr_h2 || !f->tr_h3 || !f->tr_f1 ||
+	    !f->tr_f2 || !f->tr_f3 || !f->tr_ft || !f->tr_hist[0] || !f->tr_hist[1] || !f->tr_q0 || !f->tr_q1 ||
+	    !f->tr_out || !f->p_tmp_a || !f->p_act || !f->p_image || !f->p_mask) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -843,46 +851,52 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
+	uint32_t s = (uint32_t)f->d.scale;
+	if (s < 1)
+		s = 1;
 	struct dims dm;
 	dm.w = w;
 	dm.h = h;
-	dm.hw = w / 2 > 0 ? w / 2 : 1;
-	dm.hh = h / 2 > 0 ? h / 2 : 1;
+	dm.fw = w / s > 0 ? w / s : 1;
+	dm.fh = h / s > 0 ? h / s : 1;
+	dm.hw = dm.fw / 2 > 0 ? dm.fw / 2 : 1;
+	dm.hh = dm.fh / 2 > 0 ? dm.fh / 2 : 1;
 	dm.qw = dm.hw / 2 > 0 ? dm.hw / 2 : 1;
 	dm.qh = dm.hh / 2 > 0 ? dm.hh / 2 : 1;
 	vec2_set(&dm.texel, 1.0f / (float)dm.hw, 1.0f / (float)dm.hh);
-	vec2_set(&dm.texel_full, 1.0f / (float)w, 1.0f / (float)h);
+	vec2_set(&dm.texel_full, 1.0f / (float)dm.fw, 1.0f / (float)dm.fh);
 	vec2_set(&dm.texel_q, 1.0f / (float)dm.qw, 1.0f / (float)dm.qh);
+	vec2_set(&dm.texel_src, 1.0f / (float)w, 1.0f / (float)h);
 	vec2_zero(&dm.zero);
 
-	/* Faut-il recalculer le contour pour cette image ? (limite d'analyses par
-	 * seconde, rendus multiples d'une meme image...) */
-	if (f->cache_w != w || f->cache_h != h)
+	if (f->cache_w != dm.fw || f->cache_h != dm.fh)
 		f->cache_valid = 0;
+	struct obs_video_info ovi;
+	uint64_t frame_ns = 16666667ULL;
+	if (obs_get_video_info(&ovi) && ovi.fps_num > 0)
+		frame_ns = (uint64_t)(1e9 * (double)ovi.fps_den / (double)ovi.fps_num);
 	bool stab_on = f->d.tmp_a60 < 0.995f;
-	bool analyze = clock_step(&f->clk, obs_get_video_frame_time(), stab_on, f->d.tmp_a60, f->max_fps,
+	bool analyze = clock_step(&f->clk, obs_get_video_frame_time(), frame_ns, stab_on, f->d.tmp_a60, f->max_fps,
 				  !f->cache_valid) != 0;
-	if (f->hist_w != w || f->hist_h != h)
+	if (f->hist_w != dm.fw || f->hist_h != dm.fh)
 		f->clk.hist_valid = 0;
 
 	struct vec2 blur_h, blur_v, dil_h, dil_v;
-	vec2_set(&blur_h, f->d.blur_step / (float)w, 0.0f);
-	vec2_set(&blur_v, 0.0f, f->d.blur_step / (float)h);
-	vec2_set(&dil_h, f->d.dil_step / (float)w, 0.0f);
-	vec2_set(&dil_v, 0.0f, f->d.dil_step / (float)h);
+	vec2_set(&blur_h, f->d.blur_step / (float)dm.fw, 0.0f);
+	vec2_set(&blur_v, 0.0f, f->d.blur_step / (float)dm.fh);
+	vec2_set(&dil_h, f->d.dil_step / (float)dm.fw, 0.0f);
+	vec2_set(&dil_v, 0.0f, f->d.dil_step / (float)dm.fh);
 
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
 		return;
 
 	f->act_step_cur = 1.0f;
 
-	/* Image sans nouvelle analyse : on dessine directement l'image du jeu
-	 * (toujours la plus recente) + le dernier contour calcule. */
 	if (!analyze) {
 		gs_texture_t *outline = tex_of(f->tr_out);
 		if (!outline)
 			goto fail;
-		apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.zero);
+		apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.texel_src, &dm.zero);
 		gs_effect_set_texture(f->p_mask, outline);
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
@@ -903,7 +917,7 @@ static void of_render(void *data, gs_effect_t *unused)
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.zero);
+	apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.texel_src, &dm.zero);
 	obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Detect");
 	gs_blend_state_pop();
 	gs_texrender_end(f->tr_full);
@@ -912,11 +926,19 @@ static void of_render(void *data, gs_effect_t *unused)
 	if (!full)
 		goto fail;
 
+	gs_texture_t *anal = full;
+	if (s > 1) {
+		if (!draw_pass(f, f->tr_down, dm.fw, dm.fh, full, NULL, NULL, "Down", &dm, &dm.zero))
+			goto fail;
+		anal = tex_of(f->tr_down);
+		if (!anal)
+			goto fail;
+	}
+
 	{
 		gs_texture_t *act = NULL;
 
-		/* Demi-resolution : reduction + carte d'activite */
-		if (!draw_pass(f, f->tr_h1, dm.hw, dm.hh, full, NULL, NULL, "Pool", &dm, &dm.zero))
+		if (!draw_pass(f, f->tr_h1, dm.hw, dm.hh, anal, NULL, NULL, "Pool", &dm, &dm.zero))
 			goto fail;
 		if (!draw_pass(f, f->tr_q0, dm.qw, dm.qh, tex_of(f->tr_h1), NULL, NULL, "ActInit", &dm, &dm.zero))
 			goto fail;
@@ -926,7 +948,8 @@ static void of_render(void *data, gs_effect_t *unused)
 			float step = 1.0f;
 			for (int i = 0; i < n; i++) {
 				f->act_step_cur = step;
-				if (!draw_pass(f, dst_q, dm.qw, dm.qh, tex_of(src_q), NULL, NULL, "ActDil", &dm, &dm.zero))
+				if (!draw_pass(f, dst_q, dm.qw, dm.qh, tex_of(src_q), NULL, NULL, "ActDil", &dm,
+					       &dm.zero))
 					goto fail;
 				gs_texrender_t *tmp = src_q;
 				src_q = dst_q;
@@ -952,54 +975,54 @@ static void of_render(void *data, gs_effect_t *unused)
 			       &dm.zero))
 			goto fail;
 
-		/* Pleine resolution */
-		if (!draw_pass(f, f->tr_f1, w, h, full, tex_of(f->tr_h2), NULL, "Compose", &dm, &dm.zero))
+		if (!draw_pass(f, f->tr_f1, dm.fw, dm.fh, anal, tex_of(f->tr_h2), NULL, "Compose", &dm, &dm.zero))
 			goto fail;
-		if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), NULL, act, "Blur", &dm, &blur_h))
+		if (!draw_pass(f, f->tr_f2, dm.fw, dm.fh, tex_of(f->tr_f1), NULL, act, "Blur", &dm, &blur_h))
 			goto fail;
-		if (!draw_pass(f, f->tr_f3, w, h, tex_of(f->tr_f2), NULL, act, "Blur", &dm, &blur_v))
+		if (!draw_pass(f, f->tr_f3, dm.fw, dm.fh, tex_of(f->tr_f2), NULL, act, "Blur", &dm, &blur_v))
 			goto fail;
-		if (!draw_pass(f, f->tr_ft, w, h, tex_of(f->tr_f1), tex_of(f->tr_f3), NULL, "Feat", &dm, &dm.zero))
+		if (!draw_pass(f, f->tr_ft, dm.fw, dm.fh, tex_of(f->tr_f1), tex_of(f->tr_f3), NULL, "Feat", &dm,
+			       &dm.zero))
 			goto fail;
-		if (!draw_pass(f, f->tr_f1, w, h, tex_of(f->tr_ft), tex_of(f->tr_h1), NULL, "Ridge", &dm, &dm.zero))
+		if (!draw_pass(f, f->tr_f1, dm.fw, dm.fh, tex_of(f->tr_ft), tex_of(f->tr_h1), NULL, "Ridge", &dm,
+			       &dm.zero))
 			goto fail;
-		if (!draw_pass(f, f->tr_f3, w, h, tex_of(f->tr_f1), tex_of(f->tr_h1), NULL, "Prune", &dm, &dm.zero))
+		if (!draw_pass(f, f->tr_f3, dm.fw, dm.fh, tex_of(f->tr_f1), tex_of(f->tr_h1), NULL, "Prune", &dm,
+			       &dm.zero))
 			goto fail;
 
-		/* Stabilite temporelle de la ligne centrale */
 		gs_texture_t *cline = tex_of(f->tr_f3);
 		if (!cline)
 			goto fail;
 		if (stab_on) {
 			gs_texture_t *prev = f->clk.hist_valid ? tex_of(f->tr_hist[f->hist_latest]) : cline;
 			int widx = f->clk.hist_valid ? 1 - f->hist_latest : 0;
-			if (!prev ||
-			    !draw_pass(f, f->tr_hist[widx], w, h, cline, prev, NULL, "Temporal", &dm, &dm.zero))
+			if (!prev || !draw_pass(f, f->tr_hist[widx], dm.fw, dm.fh, cline, prev, NULL, "Temporal", &dm,
+						&dm.zero))
 				goto fail;
 			f->hist_latest = widx;
 			f->clk.hist_valid = 1;
-			f->hist_w = w;
-			f->hist_h = h;
+			f->hist_w = dm.fw;
+			f->hist_h = dm.fh;
 			cline = tex_of(f->tr_hist[f->hist_latest]);
 			if (!cline)
 				goto fail;
 		} else {
 			f->clk.hist_valid = 0;
 		}
-		if (!draw_pass(f, f->tr_f2, w, h, cline, NULL, act, "Blur", &dm, &dil_h))
+		if (!draw_pass(f, f->tr_f2, dm.fw, dm.fh, cline, NULL, act, "Blur", &dm, &dil_h))
 			goto fail;
-		if (!draw_pass(f, f->tr_out, w, h, tex_of(f->tr_f2), NULL, act, "Blur", &dm, &dil_v))
+		if (!draw_pass(f, f->tr_out, dm.fw, dm.fh, tex_of(f->tr_f2), NULL, act, "Blur", &dm, &dil_v))
 			goto fail;
 		f->cache_valid = 1;
-		f->cache_w = w;
-		f->cache_h = h;
+		f->cache_w = dm.fw;
+		f->cache_h = dm.fh;
 	}
 
-	/* Passe finale (a l'ecran) : image du jeu + dernier contour calcule */
 	gs_texture_t *outline = tex_of(f->tr_out);
 	if (!outline)
 		goto fail;
-	apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.zero);
+	apply_params(f, &dm.texel, &dm.texel_full, &dm.texel_q, &dm.texel_src, &dm.zero);
 	gs_effect_set_texture(f->p_image, full);
 	gs_effect_set_texture(f->p_mask, outline);
 	gs_blend_state_push();
@@ -1030,6 +1053,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v14 charge");
+	blog(LOG_INFO, "[outline-smooth] v19 charge");
 	return true;
 }
