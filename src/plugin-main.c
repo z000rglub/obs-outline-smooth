@@ -1,12 +1,9 @@
 /*
- * Valorant Outline Smooth v23 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v24 - filtre video OBS (GPU, optimise)
  *
- * - Detection renforcee sur les contours sombres/faibles (bras, cou, jambes)
- *   via sat_min/lum_min abaisses et PSCompose(0.04, 0.22).
- * - PSBridge resserre a 8 px max : comble les micro-coupures sans traverser
- *   le torse.
- * - Dilatation plus fine (sd >= 0.42) pour une epaisseur plus nette et
- *   uniforme sur tout le corps.
+ * - PSTemporal ameliore : ne desactive plus le lissage pendant le mouvement
+ *   tant qu'un contour reste present a proximite (cb > 0.05), tout en
+ *   effacant immediatement des que le contour quitte la zone (pas de trainee).
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -364,7 +361,7 @@ static const char *EFFECT_SRC =
 	"\treturn float4(c, c, c, c);\n"
 	"}\n"
 	"\n"
-	"/* 12b - Stabilite temporelle de la LIGNE CENTRALE */\n"
+	"/* 12b - Stabilite temporelle de la LIGNE CENTRALE (stable meme en mouvement) */\n"
 	"float4 PSTemporal(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat cur = image.Sample(textureSampler, v_in.uv).r;\n"
@@ -387,7 +384,10 @@ static const char *EFFECT_SRC =
 	"\tpb = pb / ws;\n"
 	"\tfloat mo = abs(cb - pb) / (cb + pb + 0.02);\n"
 	"\tmo = smoothstep(tmp_k0, tmp_k1, mo);\n"
-	"\tfloat rate = tmp_a + (1.0 - tmp_a) * mo;\n"
+	"\tfloat rate_up = lerp(tmp_a, 0.85, mo);\n"
+	"\tfloat near_cur = smoothstep(0.02, 0.08, cb);\n"
+	"\tfloat rate_down = lerp(0.95, lerp(tmp_a, 0.35, mo), near_cur);\n"
+	"\tfloat rate = cur > prev ? rate_up : rate_down;\n"
 	"\tfloat m = prev + (cur - prev) * rate;\n"
 	"\treturn float4(m, m, m, m);\n"
 	"}\n"
@@ -1055,6 +1055,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v23 charge");
+	blog(LOG_INFO, "[outline-smooth] v24 charge");
 	return true;
 }
