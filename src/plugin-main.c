@@ -1,10 +1,11 @@
 /*
- * Valorant Outline Smooth v21 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v22 - filtre video OBS (GPU, optimise)
  *
- * - PSBridge strictement aligne (portee max 24 px) : comble les trous le long
- *   du contour (cou, tete, bras) sans jamais remplir l'interieur du torse.
- * - PSRidge resserre (ridge_eps 0.008..0.05) : desepaissit les epaules et les
- *   coudes pour une epaisseur uniforme partout.
+ * - Detection adaptee aux contours pales/lumineux (haut de la tete) via
+ *   assouplissement de sat_min sur les hautes luminances.
+ * - gate0 abaisse (0.10) pour preserver les traits fins de la tete.
+ * - PSBridge strictement aligne et limite a 12 px max pour combler les
+ *   petites coupures sans jamais deformer la silhouette du personnage.
  * - Resolution d'analyse reglable (Moitie x4 par defaut = pas d'overload)
  *   + carte d'activite + cadence exacte jusqu'a 360 FPS.
  *
@@ -85,7 +86,7 @@ static const char *EFFECT_SRC =
 	"\treturn o;\n"
 	"}\n"
 	"\n"
-	"/* 1 - Detection par TEINTE (angle de couleur) + saturation minimale */\n"
+	"/* 1 - Detection par TEINTE + saturation adaptee aux zones claires (tete) */\n"
 	"float4 PSDetect(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat4 o = image.Sample(textureSampler, v_in.uv);\n"
@@ -101,8 +102,9 @@ static const char *EFFECT_SRC =
 	"\tfloat mx = max(c.r, max(c.g, c.b));\n"
 	"\tfloat mn = min(c.r, min(c.g, c.b));\n"
 	"\tfloat sat = (mx - mn) / (mx + 0.0001);\n"
+	"\tfloat sat_eff = sat_min * (1.0 - 0.55 * smoothstep(0.45, 0.85, mx));\n"
 	"\tfloat hue = smoothstep(hue_c0, hue_c1, cs);\n"
-	"\tfloat val = hue * smoothstep(sat_min, sat_min + 0.12, sat) * smoothstep(lum_min, lum_min + 0.18, mx);\n"
+	"\tfloat val = hue * smoothstep(sat_eff, sat_eff + 0.12, sat) * smoothstep(lum_min, lum_min + 0.18, mx);\n"
 	"\treturn float4(o.rgb, val);\n"
 	"}\n"
 	"\n"
@@ -231,8 +233,7 @@ static const char *EFFECT_SRC =
 	"\treturn smoothstep(align_lo, align_hi, al);\n"
 	"}\n"
 	"\n"
-	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES\n"
-	" * (dans le prolongement l'un de l'autre), jamais a travers le torse */\n"
+	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES */\n"
 	"float4 PSBridge(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
@@ -471,7 +472,7 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->prune_step = lmin / 5.0f / s;
 
 	float rc = clampf(u->recon, 0.0f, 1.0f);
-	float gap = rc * 24.0f;
+	float gap = rc * 12.0f;
 	d->gap_step = gap / 12.0f / s;
 	d->bridge = gap < 0.5f ? 0.0f : 1.0f;
 	d->align_lo = lerpf(0.82f, 0.48f, lerpf(0.30f, 0.90f, rc));
@@ -486,7 +487,7 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->gain = sig_a * 2.5f > 1.0f ? sig_a * 2.5f : 1.0f;
 	d->rho = 1.5f * sig_a + 1.0f + 2.0f;
 	d->ridge_eps = lerpf(0.008f, 0.05f, sm);
-	d->gate0 = 0.195f;
+	d->gate0 = 0.10f;
 
 	float th = clampf(u->thick, 1.0f, 8.0f) - 1.0f;
 	th = th / s;
@@ -1055,6 +1056,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v21 charge");
+	blog(LOG_INFO, "[outline-smooth] v22 charge");
 	return true;
 }
