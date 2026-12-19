@@ -1,10 +1,12 @@
 /*
- * Valorant Outline Smooth v20 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v21 - filtre video OBS (GPU, optimise)
  *
- * - Liaison alignee + liaison courbe/angles dans PSBridge (comble les trous
- *   tete <-> cou <-> epaules sans cout GPU supplementaire).
- * - Resolution d'analyse reglable (Moitie x4 par defaut = pas d'overload).
- * - Carte d'activite (quart de res) + cadence exacte jusqu'a 360 FPS.
+ * - PSBridge strictement aligne (portee max 24 px) : comble les trous le long
+ *   du contour (cou, tete, bras) sans jamais remplir l'interieur du torse.
+ * - PSRidge resserre (ridge_eps 0.008..0.05) : desepaissit les epaules et les
+ *   coudes pour une epaisseur uniforme partout.
+ * - Resolution d'analyse reglable (Moitie x4 par defaut = pas d'overload)
+ *   + carte d'activite + cadence exacte jusqu'a 360 FPS.
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -229,13 +231,13 @@ static const char *EFFECT_SRC =
 	"\treturn smoothstep(align_lo, align_hi, al);\n"
 	"}\n"
 	"\n"
-	"/* 7 - Liaison des interruptions : morceaux alignes + courbes/angles (cou, tete) */\n"
+	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES\n"
+	" * (dans le prolongement l'un de l'autre), jamais a travers le torse */\n"
 	"float4 PSBridge(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tif (act_tex.Sample(textureSampler, v_in.uv).a < 0.02)\n"
 	"\t\treturn float4(0.0, 0.0, 0.0, 0.0);\n"
 	"\tfloat best = 0.0;\n"
-	"\tfloat best_curv = 0.0;\n"
 	"\tfor (int k = 0; k < 6; k++) {\n"
 	"\t\tfloat ang = (float)k * 0.52359878;\n"
 	"\t\tfloat2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
@@ -243,25 +245,17 @@ static const char *EFFECT_SRC =
 	"\t\tfloat s2a = sin(2.0 * ang);\n"
 	"\t\tfloat a = 0.0;\n"
 	"\t\tfloat b = 0.0;\n"
-	"\t\tfloat ar = 0.0;\n"
-	"\t\tfloat br = 0.0;\n"
 	"\t\tfor (int i = 1; i <= 6; i++) {\n"
 	"\t\t\tfloat fi = (float)i;\n"
 	"\t\t\tfloat4 p = image.SampleLevel(textureSampler, v_in.uv + dir * fi, 0.0);\n"
 	"\t\t\tfloat4 q = image.SampleLevel(textureSampler, v_in.uv - dir * fi, 0.0);\n"
 	"\t\t\ta = max(a, p.a * align_w(p.rgb, c2a, s2a));\n"
 	"\t\t\tb = max(b, q.a * align_w(q.rgb, c2a, s2a));\n"
-	"\t\t\tif (i <= 4) {\n"
-	"\t\t\t\tar = max(ar, p.a);\n"
-	"\t\t\t\tbr = max(br, q.a);\n"
-	"\t\t\t}\n"
 	"\t\t}\n"
 	"\t\tbest = max(best, min(a, b));\n"
-	"\t\tbest_curv = max(best_curv, min(ar, br));\n"
 	"\t}\n"
-	"\tfloat br_val = max(best, best_curv * 0.70);\n"
 	"\tfloat rej = mask_tex.SampleLevel(textureSampler, v_in.uv, 0.0).g;\n"
-	"\treturn float4(br_val * bridge, rej, 0.0, 0.0);\n"
+	"\treturn float4(best * bridge, rej, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
 	"/* 8 - Composition du masque */\n"
@@ -477,11 +471,11 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->prune_step = lmin / 5.0f / s;
 
 	float rc = clampf(u->recon, 0.0f, 1.0f);
-	float gap = rc * 40.0f;
+	float gap = rc * 24.0f;
 	d->gap_step = gap / 12.0f / s;
 	d->bridge = gap < 0.5f ? 0.0f : 1.0f;
-	d->align_lo = lerpf(0.80f, 0.40f, lerpf(0.30f, 0.94f, rc));
-	d->align_hi = d->align_lo + 0.30f;
+	d->align_lo = lerpf(0.82f, 0.48f, lerpf(0.30f, 0.90f, rc));
+	d->align_hi = d->align_lo + 0.28f;
 
 	float sm = clampf(u->smooth, 0.0f, 1.0f);
 	float sigma = lerpf(0.45f, 2.0f, sm);
@@ -491,7 +485,7 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	d->blur_step = sig_a / 1.6f;
 	d->gain = sig_a * 2.5f > 1.0f ? sig_a * 2.5f : 1.0f;
 	d->rho = 1.5f * sig_a + 1.0f + 2.0f;
-	d->ridge_eps = lerpf(0.01f, 0.12f, sm);
+	d->ridge_eps = lerpf(0.008f, 0.05f, sm);
 	d->gate0 = 0.195f;
 
 	float th = clampf(u->thick, 1.0f, 8.0f) - 1.0f;
@@ -1061,6 +1055,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v20 charge");
+	blog(LOG_INFO, "[outline-smooth] v21 charge");
 	return true;
 }
