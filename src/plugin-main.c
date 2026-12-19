@@ -1,13 +1,12 @@
 /*
- * Valorant Outline Smooth v22 - filtre video OBS (GPU, optimise)
+ * Valorant Outline Smooth v23 - filtre video OBS (GPU, optimise)
  *
- * - Detection adaptee aux contours pales/lumineux (haut de la tete) via
- *   assouplissement de sat_min sur les hautes luminances.
- * - gate0 abaisse (0.10) pour preserver les traits fins de la tete.
- * - PSBridge strictement aligne et limite a 12 px max pour combler les
- *   petites coupures sans jamais deformer la silhouette du personnage.
- * - Resolution d'analyse reglable (Moitie x4 par defaut = pas d'overload)
- *   + carte d'activite + cadence exacte jusqu'a 360 FPS.
+ * - Detection renforcee sur les contours sombres/faibles (bras, cou, jambes)
+ *   via sat_min/lum_min abaisses et PSCompose(0.04, 0.22).
+ * - PSBridge resserre a 8 px max : comble les micro-coupures sans traverser
+ *   le torse.
+ * - Dilatation plus fine (sd >= 0.42) pour une epaisseur plus nette et
+ *   uniforme sur tout le corps.
  *
  * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
  * passe. apply_params() les re-applique avant CHAQUE passe.
@@ -104,7 +103,7 @@ static const char *EFFECT_SRC =
 	"\tfloat sat = (mx - mn) / (mx + 0.0001);\n"
 	"\tfloat sat_eff = sat_min * (1.0 - 0.55 * smoothstep(0.45, 0.85, mx));\n"
 	"\tfloat hue = smoothstep(hue_c0, hue_c1, cs);\n"
-	"\tfloat val = hue * smoothstep(sat_eff, sat_eff + 0.12, sat) * smoothstep(lum_min, lum_min + 0.18, mx);\n"
+	"\tfloat val = hue * smoothstep(sat_eff, sat_eff + 0.10, sat) * smoothstep(lum_min, lum_min + 0.14, mx);\n"
 	"\treturn float4(o.rgb, val);\n"
 	"}\n"
 	"\n"
@@ -259,13 +258,13 @@ static const char *EFFECT_SRC =
 	"\treturn float4(best * bridge, rej, 0.0, 0.0);\n"
 	"}\n"
 	"\n"
-	"/* 8 - Composition du masque */\n"
+	"/* 8 - Composition du masque : seuil bas pour capter les traits sombres/fins */\n"
 	"float4 PSCompose(VertData v_in) : TARGET\n"
 	"{\n"
 	"\tfloat m0 = image.Sample(textureSampler, v_in.uv).a;\n"
 	"\tfloat4 bb = mask_tex.Sample(textureSampler, v_in.uv);\n"
 	"\tfloat m = max(m0 * (1.0 - bb.g), bb.r);\n"
-	"\tm = smoothstep(0.08, 0.40, m);\n"
+	"\tm = smoothstep(0.04, 0.22, m);\n"
 	"\treturn float4(m, m, m, m);\n"
 	"}\n"
 	"\n"
@@ -463,20 +462,20 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 	float tol = lerpf(12.0f, 44.0f, det);
 	d->hue_c0 = cosf(tol * deg2rad);
 	d->hue_c1 = cosf(tol * 0.5f * deg2rad);
-	d->sat_min = lerpf(0.30f, 0.10f, det);
-	d->lum_min = lerpf(0.16f, 0.04f, det);
+	d->sat_min = lerpf(0.22f, 0.06f, det);
+	d->lum_min = lerpf(0.10f, 0.015f, det);
 
 	float cl = clampf(u->clean, 0.0f, 1.0f);
 	d->fill_lo = lerpf(0.70f, 0.40f, lerpf(0.4f, 1.0f, cl));
-	float lmin = cl * 16.667f;
+	float lmin = cl * 24.0f;
 	d->prune_step = lmin / 5.0f / s;
 
 	float rc = clampf(u->recon, 0.0f, 1.0f);
-	float gap = rc * 12.0f;
+	float gap = rc * 8.0f;
 	d->gap_step = gap / 12.0f / s;
 	d->bridge = gap < 0.5f ? 0.0f : 1.0f;
-	d->align_lo = lerpf(0.82f, 0.48f, lerpf(0.30f, 0.90f, rc));
-	d->align_hi = d->align_lo + 0.28f;
+	d->align_lo = lerpf(0.84f, 0.55f, lerpf(0.30f, 0.90f, rc));
+	d->align_hi = d->align_lo + 0.25f;
 
 	float sm = clampf(u->smooth, 0.0f, 1.0f);
 	float sigma = lerpf(0.45f, 2.0f, sm);
@@ -491,9 +490,9 @@ static void compute_derived(const struct user_settings *u, struct derived *d)
 
 	float th = clampf(u->thick, 1.0f, 8.0f) - 1.0f;
 	th = th / s;
-	if (th < 0.3f)
-		th = 0.3f;
-	float sd = th * 0.35f > 0.6f ? th * 0.35f : 0.6f;
+	if (th < 0.2f)
+		th = 0.2f;
+	float sd = th * 0.30f > 0.42f ? th * 0.30f : 0.42f;
 	d->dil_step = sd / 1.6f;
 	d->dil_p = erff(1.0f / (2.0f * 1.41421356f * sd));
 	d->dil_r = expf(-((th * 0.5f) * (th * 0.5f)) / (2.0f * sd * sd));
@@ -722,11 +721,11 @@ static void of_defaults(obs_data_t *s)
 {
 	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
 	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
-	obs_data_set_default_double(s, "detect", 0.60);
+	obs_data_set_default_double(s, "detect", 0.65);
 	obs_data_set_default_double(s, "clean", 0.60);
 	obs_data_set_default_double(s, "recon", 0.65);
 	obs_data_set_default_double(s, "smooth", 0.30);
-	obs_data_set_default_double(s, "thick", 4.0);
+	obs_data_set_default_double(s, "thick", 3.5);
 	obs_data_set_default_double(s, "stab", 0.70);
 	obs_data_set_default_double(s, "soft", 0.12);
 	obs_data_set_default_double(s, "strength", 1.0);
@@ -1056,6 +1055,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v22 charge");
+	blog(LOG_INFO, "[outline-smooth] v23 charge");
 	return true;
 }
